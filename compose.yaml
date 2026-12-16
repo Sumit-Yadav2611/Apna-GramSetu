@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: gramsetu
+      POSTGRES_USER: gramsetu
+      POSTGRES_PASSWORD: ${LOCAL_POSTGRES_PASSWORD:?Set LOCAL_POSTGRES_PASSWORD before launching}
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - gramsetu_pg:/var/lib/postgresql/data
+volumes:
+  gramsetu_pg:

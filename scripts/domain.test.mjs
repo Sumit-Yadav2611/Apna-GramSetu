@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {PGlite} from '@electric-sql/pglite';
+import request from 'supertest';
+import {createApp} from '../server/app.js';
+const db=new PGlite();await db.exec(readFileSync(new URL('../server/migrations/001_core.sql',import.meta.url),'utf8'));
+const pool={async query(sql,params=[]){const r=await db.query(sql,params);return {rows:r.rows,rowCount:r.affectedRows??r.rows.length}},async connect(){return {query:this.query.bind(this),release(){}}}};
+const files=new Map();const store={async put(k,v,o){files.set(k,{body:v,httpMetadata:o.httpMetadata})},async get(k){return files.get(k)},async delete(k){files.delete(k)}};
+const identities={admin:['1','admin@example.test'],resident:['2','resident@example.test'],member:['3','member@example.test'],other:['4','other@example.test']};
+let pendingIdentity, capturedNonce, verified=true, codeVerifier;
+const oauthClient={generateAuthUrl(options){const url=new URL('https://accounts.google.com/o/oauth2/v2/auth');url.searchParams.set('state',options.state);url.searchParams.set('code_challenge',options.code_challenge);return url.toString()},async getToken({code,codeVerifier:v}){assert.equal(code,'test-google-code');codeVerifier=v;return {tokens:{id_token:'test-id-token'}}},async verifyIdToken({idToken,audience}){assert.equal(idToken,'test-id-token');assert.equal(audience,'test-client');return {getPayload:()=>({sub:pendingIdentity[0],email:pendingIdentity[1],email_verified:verified,nonce:capturedNonce})}}};
+const origin='http://localhost:5173';const app=createApp({pool,store,origin,adminEmail:'admin@example.test',googleClientId:'test-client',oauthClient});
+const clients={};
+async function login(identity,agent=request.agent(app)){
+ pendingIdentity=identity;const start=await agent.get('/api/auth/google').expect(303);const location=new URL(start.headers.location);const state=location.searchParams.get('state');capturedNonce=location.searchParams.get('nonce');assert(state&&capturedNonce&&location.searchParams.get('code_challenge'));assert.match(start.headers['set-cookie'][0],/HttpOnly/);
+ const callback=await agent.get('/api/auth/google/callback').query({state,code:'test-google-code'}).expect(303);assert.equal(callback.headers.location,verified?origin+'/':origin+'/?auth=failed');assert(codeVerifier);return {agent,state};
+}
+for(const [name,identity] of Object.entries(identities))clients[name]=(await login(identity)).agent;
+const unauthorized=request.agent(app);verified=false;await login(['5','unverified@example.test'],unauthorized);await unauthorized.get('/api/bootstrap').expect(401);verified=true;
+const replay=await login(['6','replay@example.test']);await request(app).get('/api/auth/google/callback').set('Cookie','gs_oauth='+replay.state).query({state:replay.state,code:'test-google-code'}).expect(303).expect('Location',origin+'/?auth=failed');
+await request(app).get('/api/bootstrap').set('oai-authenticated-user-id','1').set('oai-authenticated-user-email','admin@example.test').expect(401);
+async function call(path,{as='admin',method='GET',body,expected=200}={}){let r=(as?clients[as]:request(app))[method.toLowerCase()]('/api'+path).set('Origin',origin);if(body!==undefined)r=r.send(body);const response=await r;assert.equal(response.status,expected,JSON.stringify(response.body));return response.body}
+const empty=await call('/bootstrap');assert.equal(empty.config,null);assert.deepEqual(empty.complaints,[]);assert.deepEqual(empty.funds,[]);
+await call('/bootstrap',{as:null,expected:401});
+await call('/settings',{as:'resident',method:'POST',body:{name:'Test',district:'Test',state:'Test',wards:5},expected:403});
+await call('/settings',{method:'POST',body:{name:'Test Panchayat',district:'Test District',state:'Test State',wards:5}});
+await call('/staff',{method:'POST',body:{email:'member@example.test',ward:'Ward 01'}});
+assert.equal((await call('/session',{as:'member'})).user.role,'ward_member');
+const photo='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XGioAAAAASUVORK5CYII=';
+const c=await call('/complaints',{as:'resident',method:'POST',expected:201,body:{title:'Test repair',category:'Water supply',ward:'Ward 01',location:'Test public landmark',description:'Test complaint',priority:'Medium',photo,geo:{lat:25,lng:82}}});
+assert(c.photo);assert(c.geo);assert.equal(files.size,1);assert.equal((await call('/bootstrap',{as:'other'})).complaints[0].geo,null);
+await call('/complaints/'+c.id+'/status',{as:'resident',method:'PATCH',body:{status:'In Progress',note:'Not authorised'},expected:403});
+const updated=await call('/complaints/'+c.id+'/status',{as:'member',method:'PATCH',body:{status:'In Progress',note:'Inspection complete'}});
+assert.equal(updated.status,'In Progress');assert.equal(updated.history.length,2);
+await call('/complaints/'+c.id+'/status',{as:'member',method:'PATCH',body:{status:'Resolved',note:'Done'},expected:400});
+const done=await call('/complaints/'+c.id+'/status',{as:'member',method:'PATCH',body:{status:'Resolved',note:'Done',repairPhoto:photo}});
+assert.equal(done.status,'Resolved');assert(done.repairPhoto);assert.equal(files.size,2);
+const f=await call('/funds',{method:'POST',expected:201,body:{name:'Test project',category:'Roads & infrastructure',ward:'All wards',source:'Test grant',reference:'TEST-001',description:'Test only',allocated:100,spent:50,status:'In Progress'}});
+await call('/funds/'+f.id,{method:'PATCH',body:{...f,spent:80}});assert.equal(Number((await db.query('SELECT count(*) AS n FROM fund_audit')).rows[0].n),2);
+assert.equal((await call('/bootstrap',{as:'admin'})).funds[0].spent,80);
+for(const as of ['resident','member','other']){
+ const records=await call('/bootstrap',{as});assert.deepEqual(records.funds,[]);assert.equal(records.complaints.length,1);
+ await call('/funds',{as,expected:403});
+ await call('/funds',{as,method:'POST',body:f,expected:403});
+ await call('/funds/'+f.id,{as,expected:403});
+ await call('/funds/'+f.id,{as,method:'PATCH',body:{...f,spent:90},expected:403});
+}
+// All expense records are private and the fund's spending changes atomically.
+const original=await call('/funds/'+f.id);
+const expense={fund_id:f.id,complaint_id:c.id,title:'Repair parts',amount:10,expense_date:new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}),reference:'VOUCHER-001',note:'Verified repair expense'};
+await call('/maintenance',{as:'resident',method:'POST',body:expense,expected:403});
+await call('/maintenance',{as:'member',method:'POST',body:expense,expected:403});
+const expenseResult=await call('/maintenance',{method:'POST',body:expense,expected:201});
+assert.equal(expenseResult.fund.spent,original.spent+10);
+assert.equal(expenseResult.fund.maintenance_total,10);
+assert.equal((await call('/bootstrap')).maintenance.length,1);
+assert.deepEqual((await call('/bootstrap',{as:'resident'})).maintenance,[]);
+assert.deepEqual((await call('/bootstrap',{as:'member'})).maintenance,[]);
+await call('/maintenance',{method:'POST',body:{...expense,amount:11},expected:409});
+assert.equal((await call('/funds/'+f.id)).spent,90);
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM maintenance_costs')).rows[0].n),1);
+await call('/funds/'+f.id,{method:'PATCH',body:{...f,spent:9},expected:400});
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM fund_audit')).rows[0].n),3);
+const meeting={kind:'meeting',title:'Village planning meeting',body:'Meeting agenda',audience:'everyone',priority:'important',meeting_at:new Date(Date.now()+86400000).toISOString(),venue:'Panchayat Bhawan'};
+await call('/community',{as:'resident',method:'POST',body:meeting,expected:403});
+await call('/community',{as:'member',method:'POST',body:meeting,expected:403});
+await call('/community',{method:'POST',body:{...meeting,meeting_at:'2020-01-01T00:00:00Z'},expected:400});
+// Same-origin CSRF protection: cross-origin mutations and forged identity are rejected.
+await clients.admin.post('/api/community').set('Origin','https://untrusted.example').send(meeting).expect(403);
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM community_posts')).rows[0].n),0);
+const mt=await call('/community',{method:'POST',body:meeting,expected:201});
+assert.equal((await call('/bootstrap',{as:'resident'})).posts[0].id,mt.id);
+assert.equal((await call('/bootstrap',{as:'member'})).posts[0].id,mt.id);
+const notice=await call('/community',{method:'POST',body:{kind:'notice',title:'Staff update',body:'Important message',audience:'staff',priority:'important'},expected:201});
+assert.equal((await call('/bootstrap',{as:'member'})).posts.length,2);
+assert.equal((await call('/bootstrap',{as:'resident'})).posts.length,1);
+await call('/community/'+mt.id,{method:'PATCH',body:{...meeting,title:'Updated meeting'}});
+await call('/community/'+mt.id,{method:'PATCH',body:{state:'cancelled'}});
+assert.equal((await call('/bootstrap',{as:'resident'})).posts[0].state,'cancelled');
+await call('/community/'+notice.id,{method:'PATCH',body:{state:'archived'}});
+assert.equal((await call('/bootstrap',{as:'member'})).posts.length,1);
+assert.equal((await call('/bootstrap',{as:'admin'})).posts.length,2);
+await clients.resident.get(c.photo).expect(200);await request(app).get(c.photo).expect(401);
+const before=await call('/bootstrap',{as:'resident'});assert.equal(before.user.role,'resident');await clients.resident.post('/api/auth/logout').set('Origin',origin).send({}).expect(200);await clients.resident.get('/api/bootstrap').expect(401);
+await db.close();
+console.log('PASS: PostgreSQL-compatible core, Express API, verified OAuth session flow, replay protection, private funds and expenses, ward roles, geolocation privacy, media gating, announcements and meetings.');
